@@ -10,7 +10,8 @@
 //	fetch VERSION DIRECTORY  # brings the binaries of a signed version, for an image
 //	LIST                     # makes, signs and publishes one of the lists of the program
 //
-// It needs git and gh, the command of GitHub. Fetch needs only gh.
+// Sign refuses a version whose tag is not in the history of main, before it
+// builds anything. It needs git and gh, the command of GitHub. Fetch needs only gh.
 package signing
 
 import (

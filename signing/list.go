@@ -27,8 +27,7 @@ func (j *job) list(ctx context.Context, l List) error {
 	var list []byte
 	var said string
 	err := j.screen.step("Making the list of "+l.Name+" of main", "Made the list of "+l.Name+" of main", func() error {
-		const main = "refs/remotes/origin/main"
-		_, err := j.git(ctx, "fetch", "-q", "origin", "+refs/heads/main:"+main)
+		err := j.fetchMain(ctx)
 		if err == nil {
 			w, err = j.copyOf(ctx, main)
 		}
