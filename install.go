@@ -1,8 +1,6 @@
 package release
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -56,6 +54,18 @@ func (w writer) Write(b []byte) (int, error) { w(len(b)); return len(b), nil }
 // SHA-256. Only Check makes one.
 type Sum struct{ version, file, hex string }
 
+// ReadSums is the SHA-256 of each file that a SHA256SUMS names. It does not say
+// who made them: VerifySums does.
+func ReadSums(text []byte) map[string]string {
+	sums := map[string]string{}
+	for line := range strings.Lines(string(text)) {
+		if f := strings.Fields(line); len(f) == 2 {
+			sums[strings.TrimPrefix(f[1], "*")] = strings.ToLower(f[0])
+		}
+	}
+	return sums
+}
+
 // Check reads the sums of a release, and refuses them when they are not signed
 // for this program and version.
 func (c *Client) Check(ctx context.Context, version string) (Sum, error) {
@@ -81,13 +91,7 @@ func (c *Client) Check(ctx context.Context, version string) (Sum, error) {
 		}
 	}
 	want := Sum{version: version, file: c.Program.Asset(runtime.GOOS, runtime.GOARCH)}
-	sc := bufio.NewScanner(bytes.NewReader(sums))
-	for sc.Scan() {
-		f := strings.Fields(sc.Text())
-		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == want.file {
-			want.hex = strings.ToLower(f[0])
-		}
-	}
+	want.hex = ReadSums(sums)[want.file]
 	if len(want.hex) != 64 {
 		return Sum{}, fmt.Errorf("release %s has no %s", version, want.file)
 	}
