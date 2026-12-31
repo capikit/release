@@ -1,0 +1,4 @@
+dist/
+go.work
+go.work.sum
+/cover.out

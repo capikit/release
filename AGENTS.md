@@ -1,0 +1,17 @@
+# AGENTS.md
+
+For everyone who changes the code of **release**, people and AI agents. What is the same in every repository of the
+family is in [the standard of capikit](https://github.com/capikit/.github/blob/main/STANDARD.md). Here:
+
+- **It knows no program by name.** Names, folders and settings are given by who uses it.
+- **It does one thing.** What only one program needs stays in that program.
+- Before 1.0.0 a name can change. The tools of capikit that use it are corrected together.
+- **A check of a signature is never made weaker.** `release` refuses the key of another, another program,
+  another version, a changed file and a release that is not signed, and `TestReleasesAreSigned` has all of
+  these. A program that does not say its key is refused.
+- **`autoupdate` runs as root on a folder that the service's user owns.** What it reads there has a limit
+  and is a regular file, and what it writes never follows a link.
+- The tests of `signing` make and open a real key, which takes 1 GB of memory for some seconds.
+- Nothing private in the code, the tests or the messages. No target of the Makefile deletes files.
+
+`make build`, `make test`, `make cover` (the total coverage) and `make check` (all the checks).
