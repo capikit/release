@@ -68,9 +68,13 @@ type github struct {
 	releases map[string]map[string]string
 	calls    []string // what changed something
 	broken   string   // the command that fails
+	git      string   // the one of git that fails, as git does: not with 1
 }
 
 func (g *github) run(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	if args[0] == "git" && args[1] == g.git {
+		args = []string{"sh", "-c", "echo fatal: git is broken >&2; exit 128"}
+	}
 	if args[0] != "gh" {
 		return system{}.run(ctx, dir, env, args...)
 	}
@@ -113,6 +117,17 @@ func (g *github) run(ctx context.Context, dir string, env []string, args ...stri
 	return "", nil
 }
 
+// gitIn runs git for the test, as somebody.
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	args = append([]string{"git", "-c", "user.name=Ana", "-c", "user.email=ana@example.com"}, args...)
+	out, err := system{}.run(t.Context(), dir, os.Environ(), args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(out)
+}
+
 const sums = "abc  tool_linux_amd64\n"
 
 // shop is a repository with the version v1.2.3 published, and its command. The
@@ -127,13 +142,7 @@ func shop(t *testing.T) (*job, *github, signer, *bytes.Buffer) {
 	origin, root := filepath.Join(t.TempDir(), "origin.git"), t.TempDir()
 	write(t, root+"/go.mod", "module tool\n\ngo 1.27.4\n")
 	write(t, root+"/birds.txt", "wren")
-	git := func(args ...string) {
-		t.Helper()
-		args = append([]string{"git", "-c", "user.name=Ana", "-c", "user.email=ana@example.com"}, args...)
-		if _, err := (system{}).run(t.Context(), root, os.Environ(), args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	git := func(args ...string) { t.Helper(); gitIn(t, root, args...) }
 	git("init", "-q", "-b", "main")
 	git("init", "-q", "--bare", origin)
 	git("remote", "add", "origin", origin)
@@ -318,6 +327,59 @@ func TestSignRefuses(t *testing.T) {
 	wants(t, j.do(t.Context(), []string{"sign", "v1.2.3"}), "is signed, but is not the latest")
 	if got := difference("a\nb", "b\na"); !strings.Contains(got, "another order") {
 		t.Error(got)
+	}
+}
+
+// Only what is in main is built and signed: a tag has no review of its own.
+func TestSignOnlyFromMain(t *testing.T) {
+	j, g, _, _ := shop(t)
+	git := func(args ...string) string { t.Helper(); return gitIn(t, j.root, args...) }
+	first := git("rev-parse", "HEAD")
+	reviewed := git("commit-tree", "HEAD^{tree}", "-p", first, "-m", "second")
+	alone := git("commit-tree", "HEAD^{tree}", "-p", first, "-m", "nobody saw this")
+	git("push", "-q", "origin", reviewed+":refs/heads/main", reviewed+":refs/tags/v1.3.0", alone+":refs/tags/v1.4.0")
+	g.releases["v1.3.0"] = map[string]string{release.SumsFile: sums}
+	g.releases["v1.4.0"] = map[string]string{release.SumsFile: sums}
+	ran := false // the hook comes before all that is built
+	j.Before = func(context.Context, *Work) error { ran = true; return nil }
+	sign := func(version string) error {
+		git("update-ref", "refs/remotes/origin/main", first) // this copy did not see the second commit yet
+		ran, g.calls = false, nil
+		return j.do(t.Context(), []string{"sign", version})
+	}
+
+	for _, v := range []string{"v1.3.0", "v1.2.3"} { // the last commit of main, and one before it
+		if err := sign(v); err != nil || !ran {
+			t.Errorf("%s is in main: %v", v, err)
+		}
+	}
+	refused := func(err error, wanted string) {
+		t.Helper()
+		wants(t, err, wanted)
+		if ran || len(g.calls) > 0 {
+			t.Errorf("it went on: ran %v, sent %q", ran, g.calls)
+		}
+	}
+	const no = "not in main"
+	refused(sign("v1.4.0"), no)
+	refused(sign("v1.4.0"), "merge it into main by pull request")
+
+	// Git that does not answer is not an answer.
+	g.git = "merge-base"
+	for _, v := range []string{"v1.3.0", "v1.4.0"} {
+		err := sign(v)
+		refused(err, "could not find out if it is in main")
+		refused(err, "git is broken")
+		if strings.Contains(err.Error(), no) {
+			t.Errorf("%s: a failure reads as an answer: %v", v, err)
+		}
+	}
+	g.git = ""
+	gitIn(t, git("remote", "get-url", "origin"), "update-ref", "-d", "refs/heads/main")
+	err := sign("v1.3.0")
+	refused(err, "could not get main")
+	if strings.Contains(err.Error(), no) {
+		t.Errorf("a failure reads as an answer: %v", err)
 	}
 }
 

@@ -49,6 +49,9 @@ func (j *job) sign(ctx context.Context, version string) error {
 		if _, err := j.git(ctx, "fetch", "-q", "--no-tags", "origin", tag+":"+tag); err != nil {
 			return fmt.Errorf("could not get the tag %s. If it is not the same here and in GitHub, find out why before signing: %w", version, err)
 		}
+		if err := j.inMain(ctx, tag, version); err != nil {
+			return err
+		}
 		w, err = j.copyOf(ctx, tag)
 		return err
 	})

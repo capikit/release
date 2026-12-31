@@ -58,7 +58,7 @@ sign-release: ## Sign a published release: make sign-release VERSION=v1.2.3
 ```
 
 - `new-key` makes the key, closed with a password, and writes its public half in the repository. It never takes the place of a key that exists.
-- `sign VERSION` asks for the password first, and then nobody has to wait. It builds the tag in a temporary copy, with the Go of its `go.mod`, compares the `SHA256SUMS`, signs it and sends the signature. A version that is not a trial (`v1.2.3-rc.1`) becomes the latest one.
+- `sign VERSION` asks for the password first, and then nobody has to wait. It builds the tag in a temporary copy, with the Go of its `go.mod`, compares the `SHA256SUMS`, signs it and sends the signature. A version that is not a trial (`v1.2.3-rc.1`) becomes the latest one. A tag that is not in the history of `main` is refused before anything is built: the branch is protected by review, and a tag is not.
 - `fetch VERSION DIRECTORY` brings the files that the sums name, and only when the key signed them for that program and version. What the sums do not name does not come.
 
 `Build` leaves its files, with their `SHA256SUMS`, in `dist/release`, or in `Output`. The tool needs `git` and `gh`, already signed in.

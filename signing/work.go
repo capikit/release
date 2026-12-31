@@ -143,6 +143,33 @@ func (j *job) git(ctx context.Context, args ...string) (string, error) {
 	return j.sys.run(ctx, j.root, os.Environ(), append([]string{"git"}, args...)...)
 }
 
+// main is the branch main of GitHub, as fetchMain left it here.
+const main = "refs/remotes/origin/main"
+
+func (j *job) fetchMain(ctx context.Context) error {
+	_, err := j.git(ctx, "fetch", "-q", "origin", "+refs/heads/main:"+main)
+	return err
+}
+
+// inMain refuses a tag whose commit is not in the history of main. The branch
+// is protected by review and a tag is not: whoever can push could put one on a
+// commit that nobody saw, and what is built from it runs here, beside the key.
+func (j *job) inMain(ctx context.Context, tag, version string) error {
+	if err := j.fetchMain(ctx); err != nil {
+		return fmt.Errorf("%s was not signed: could not get main, to see if the version is in it: %w", version, err)
+	}
+	_, err := j.git(ctx, "merge-base", "--is-ancestor", tag, main)
+	// Git says no with 1. With anything else it did not find out.
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return fmt.Errorf("%s was not signed: its tag is on a commit that is not in main, where changes are reviewed. See who made the tag and why. To publish that change, merge it into main by pull request and make a new version from there", version)
+	}
+	if err != nil {
+		return fmt.Errorf("%s was not signed: could not find out if it is in main: %w", version, err)
+	}
+	return nil
+}
+
 // gh runs a command of the releases of the program.
 func (j *job) gh(ctx context.Context, args ...string) (string, error) {
 	args = append(append([]string{"gh", "release"}, args...), "--repo", j.Program.Repository)
