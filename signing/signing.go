@@ -1,31 +1,28 @@
-// Package signing is the command that signs what a program takes from GitHub:
-// the sums of its releases, and the lists it has besides them.
+// Package signing is the command that signs and publishes what a program gives
+// on GitHub: its releases, and the lists it has besides them.
 //
-// It runs on the machine of the releases' owner. The private key is encrypted
+// It runs on the machine of who owns the releases. The private key is encrypted
 // with a password and never goes to GitHub. A repository has a small main with a
-// Tool, and runs it with
+// Tool, which is
 //
-//	release-sign new     # once: the key pair
-//	release-sign sign VERSION SHA256SUMS [-- CHECK...]
-//	release-sign LIST FILE [-- CHECK...]
+//	new-key                  # once: makes the key
+//	sign VERSION             # builds a published version again, compares, signs and publishes the signature
+//	fetch VERSION DIRECTORY  # brings the binaries of a signed version, for an image
+//	LIST                     # makes, signs and publishes one of the lists of the program
 //
-// CHECK is a command that runs once the key is open and before the file is
-// read: it may write it. Nothing is signed unless it succeeds, and a list it
-// leaves out is one there is no need to sign.
+// It needs git and gh, the command of GitHub. Fetch needs only gh.
 package signing
 
 import (
-	"crypto/rand"
+	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"slices"
+	"os/signal"
+	"strings"
+	"syscall"
 
 	"aead.dev/minisign"
-	"golang.org/x/term"
 
 	"github.com/capikit/release"
 )
@@ -34,220 +31,142 @@ import (
 type Tool struct {
 	Program release.Program
 	// PublicKey is the file, in the repository, that Program.Key comes from:
-	// where the public half of a new key goes.
+	// where the public half of a new key goes. AlsoIn has the other places.
 	PublicKey string
+	AlsoIn    []Place
 	// KeyFile is where the private key is, inside the user's folder of settings.
 	// Variable is the one of the environment that names another file.
 	KeyFile, Variable string
-	Lists             []List
+	// Password, when set, is the variable of the environment that has the
+	// password, for who signs without a terminal. No other command sees it.
+	Password string
+
+	// Build makes the files of a version, in a clean copy of its source. In its
+	// words, $VERSION is the version: {"make", "release", "VERSION=$VERSION"}.
+	Build []string
+	// Prepare has the commands that Build needs before it. They run at the same
+	// time.
+	Prepare [][]string
+	// Output is the folder where Build leaves SHA256SUMS: dist/release when empty.
+	Output string
+	// Before, when set, can refuse a version before it is built and signed, for
+	// example because something else has to be published first.
+	Before func(ctx context.Context, w *Work) error
+
+	Lists []List
 }
 
-// List is what the key signs besides releases.
+// Place is where a file has the public key in the middle of other text.
+type Place struct {
+	File    string
+	Pattern string // a regular expression, with the key in its only group
+}
+
+// List is what the key signs besides releases. It is a file of a release with a
+// fixed tag, which is always a pre-release: nobody takes it for a version.
 type List struct {
 	Name string // the word of the command
-	File string // what the file is usually called, for the help
-	// Sign checks the list and signs it. name is the file that the result goes
-	// to, beside the list, and said tells what was signed.
-	Sign func(list []byte, key minisign.PrivateKey) (name string, signed []byte, said string, err error)
+	Tag  string // of its release: Name when empty
+	File string // the signed list, in that release
+	// Title and Notes are for the release, when it has to be made.
+	Title, Notes string
+	// Done, when set, is what to say at the end.
+	Done string
+	// Build makes the list from the clean copy of main in w.Dir. What it leaves in
+	// w.Out is published before the list, which may name it. said tells what
+	// changes, and is shown before the password is asked for. With no list there
+	// is nothing new, and said tells why.
+	Build func(ctx context.Context, w *Work) (list []byte, said string, err error)
+	// Sign gives the list as it is published. It can leave more files in w.Out.
+	Sign func(ctx context.Context, w *Work, list []byte, key minisign.PrivateKey) (signed []byte, err error)
+	// Replace names the files of w.Out that take the place of the ones published
+	// before. Any other is published once, and never changes.
+	Replace []string
 }
-
-// asker asks for a password.
-type asker func(label string) (string, error)
 
 // Main runs the command with the arguments of the program.
 func (t Tool) Main() {
-	if err := t.run(os.Args[1:], ask); err != nil {
-		fmt.Fprintln(os.Stderr, "release-sign:", err)
+	ask := askTerminal
+	if password := os.Getenv(t.Password); password != "" {
+		// Nothing that is run from here on needs it.
+		if err := os.Unsetenv(t.Password); err != nil {
+			fmt.Fprintln(os.Stderr, "could not take the password out of the environment:", err)
+			os.Exit(1)
+		}
+		ask = func(context.Context, string) (string, error) { return password, nil }
+	}
+	// Ctrl+C ends the work, and what is temporary is taken away.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	err := newJob(t, system{}, ask, newScreen(os.Stdout)).do(ctx, os.Args[1:])
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		fmt.Fprintln(os.Stderr, "\nStopped.")
+		os.Exit(130)
+	default:
+		fmt.Fprintln(os.Stderr, "\n"+err.Error())
 		os.Exit(1)
 	}
 }
 
-func (t Tool) run(args []string, ask asker) error {
-	path, err := t.keyPath()
-	if err != nil {
-		return err
-	}
-	var check []string
-	whole := true // no "--" without a command after it
-	if i := slices.Index(args, "--"); i >= 0 {
-		args, check = args[:i], args[i+1:]
-		whole = len(check) > 0
-	}
+// job is one run of the command.
+type job struct {
+	Tool
+	sys    runner
+	ask    asker
+	screen *screen
+	open   func(context.Context) (signer, error) // openKey, which the tests replace: it is slow on purpose
+	root   string                                // of the repository
+}
+
+func newJob(t Tool, sys runner, ask asker, s *screen) *job {
+	j := &job{Tool: t, sys: sys, ask: ask, screen: s}
+	j.open = j.openKey
+	return j
+}
+
+func (j *job) do(ctx context.Context, args []string) error {
+	var work func() error
 	switch {
-	case !whole:
-	case len(args) == 1 && args[0] == "new" && check == nil:
-		return newKey(path, t.PublicKey, ask)
-	case len(args) == 3 && args[0] == "sign":
-		if !release.Valid(args[1]) {
-			return fmt.Errorf("%q is not a release version", args[1])
-		}
-		s, err := t.open(path, check, ask)
-		if err != nil {
+	case len(args) == 1 && args[0] == "new-key":
+		work = func() error { return j.newKey(ctx) }
+	case len(args) == 2 && args[0] == "sign":
+		if err := validVersion(args[1]); err != nil {
 			return err
 		}
-		return t.release(s, args[1], args[2])
-	case len(args) == 2:
-		for _, l := range t.Lists {
+		work = func() error { return j.sign(ctx, args[1]) }
+	case len(args) == 3 && args[0] == "fetch":
+		if err := validVersion(args[1]); err != nil {
+			return err
+		}
+		return j.fetch(ctx, args[1], args[2])
+	case len(args) == 1:
+		for _, l := range j.Lists {
 			if l.Name == args[0] {
-				s, err := t.open(path, check, ask)
-				if err != nil {
-					return err
-				}
-				return l.sign(s, args[1], len(check) > 0)
+				work = func() error { return j.list(ctx, l) }
 			}
 		}
 	}
-	use := "use: release-sign new | release-sign sign VERSION SHA256SUMS [-- CHECK...]"
-	for _, l := range t.Lists {
-		use += " | release-sign " + l.Name + " " + l.File + " [-- CHECK...]"
+	if work == nil {
+		use := "use one of:\n  new-key\n  sign VERSION\n  fetch VERSION DIRECTORY"
+		for _, l := range j.Lists {
+			use += "\n  " + l.Name
+		}
+		return errors.New(use)
 	}
-	return errors.New(use)
+	root, err := j.sys.run(ctx, "", os.Environ(), "git", "rev-parse", "--show-toplevel")
+	if err != nil {
+		return fmt.Errorf("this has to run inside the repository of %s: %w", j.Program.Name, err)
+	}
+	j.root = strings.TrimSpace(root)
+	return work()
 }
 
-// keyPath is where the private key is.
-func (t Tool) keyPath() (string, error) {
-	if path := os.Getenv(t.Variable); path != "" {
-		return path, nil
+// validVersion takes only what can be a tag of a release.
+func validVersion(v string) error {
+	if !release.Valid(v) || v != strings.TrimSpace(v) || !strings.HasPrefix(v, "v") {
+		return fmt.Errorf("%q is not a release version: it has to be like v1.2.3", v)
 	}
-	dir, err := os.UserConfigDir()
-	return filepath.Join(dir, t.KeyFile), err
-}
-
-func ask(label string) (string, error) {
-	fmt.Fprint(os.Stderr, label+": ")
-	b, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Fprintln(os.Stderr)
-	return string(b), err
-}
-
-// newKey makes the key, and writes its public half where the program takes it
-// from. It never takes the place of another one.
-func newKey(path, public string, ask asker) error {
-	if _, err := os.Stat(path); err == nil {
-		return fmt.Errorf("%s exists already: servers trust the key they have, so a new one is only for a lost or stolen key (move the old file away first)", path)
-	}
-	password, err := ask("Password for the new key (at least 12 characters)")
-	if err != nil {
-		return err
-	}
-	if len(password) < 12 {
-		return errors.New("the password is too short")
-	}
-	if again, err := ask("The same password again"); err != nil {
-		return err
-	} else if again != password {
-		return errors.New("the passwords are not the same")
-	}
-	pub, priv, err := minisign.GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
-	sealed, err := minisign.EncryptKey(password, priv)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, append(sealed, '\n'), 0o600); err != nil {
-		return err
-	}
-	text, err := pub.MarshalText()
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(public, append(text, '\n'), 0o644); err != nil {
-		return err
-	}
-	fmt.Printf("Private key: %s (keep a copy somewhere safe, with its password)\nPublic key:  %s\n", path, public)
-	return nil
-}
-
-// signer is the key once it is open, with its public half.
-type signer struct {
-	private minisign.PrivateKey
-	public  minisign.PublicKey
-}
-
-// open asks for the password first: the check that follows takes a while, and
-// whoever signs need not wait for it. The check never sees the password or the
-// key.
-func (t Tool) open(path string, check []string, ask asker) (signer, error) {
-	if _, err := os.Stat(path); err != nil {
-		return signer{}, fmt.Errorf("there is no key to sign with (%s says where it is, when it is not there): %w", t.Variable, err)
-	}
-	password, err := ask("Password of the release key")
-	if err != nil {
-		return signer{}, err
-	}
-	private, err := minisign.PrivateKeyFromFile(password, path)
-	if err != nil {
-		return signer{}, fmt.Errorf("the key does not open: %w", err)
-	}
-	public, _ := private.Public().(minisign.PublicKey)
-	s := signer{private, public}
-	if err := t.trusts(s.public); err != nil {
-		return signer{}, err
-	}
-	if len(check) == 0 {
-		return s, nil
-	}
-	fmt.Println("The key is open: there is nothing else to type.")
-	cmd := exec.Command(check[0], check[1:]...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return signer{}, fmt.Errorf("not signed, the check failed: %w", err)
-	}
-	return s, nil
-}
-
-// trusts says whether servers, which know one key, take what this one signs.
-func (t Tool) trusts(public minisign.PublicKey) error {
-	k, err := t.Program.PublicKey("")
-	if err != nil {
-		return err
-	}
-	if !public.Equal(k) {
-		return fmt.Errorf("this is not the key servers know (%s): they would refuse what it signs", t.PublicKey)
-	}
-	return nil
-}
-
-// release signs the sums of a version's files, next to them.
-func (t Tool) release(s signer, version, sumsFile string) error {
-	sums, err := os.ReadFile(sumsFile)
-	if err != nil {
-		return err
-	}
-	sig := minisign.SignWithComments(s.private, sums, t.Program.SignedAs(version), "signature of "+t.Program.Name+"'s "+filepath.Base(sumsFile))
-	if err := t.Program.VerifySums(s.public, version, sums, sig); err != nil {
-		return err
-	}
-	out := filepath.Join(filepath.Dir(sumsFile), release.SignatureFile)
-	if err := os.WriteFile(out, sig, 0o644); err != nil {
-		return err
-	}
-	fmt.Println("Signed:", out)
-	return nil
-}
-
-// sign signs a list, next to it. A check that leaves no list said why there is
-// nothing to sign.
-func (l List) sign(s signer, file string, checked bool) error {
-	b, err := os.ReadFile(file)
-	if checked && errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	name, signed, said, err := l.Sign(b, s.private)
-	if err != nil {
-		return fmt.Errorf("%s: %w", file, err)
-	}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(file), name), signed, 0o644); err != nil {
-		return err
-	}
-	fmt.Println("Signed:", said)
 	return nil
 }
